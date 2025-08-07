@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WW2 RTS Prototype v5 + CI</title>
+  <!-- Phaser 3 CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.80.0/dist/phaser.js"></script>
+  <style>
+    html, body { margin: 0; padding: 0; background: #0b1020; height: 100%; }
+    #gameContainer { width: 100%; height: 100vh; display: flex; align-items: center; justify-content: center; }
+    .hud {
+      position: absolute; left: 10px; top: 10px; color: #e6f2ff; font-family: system-ui, sans-serif; font-size: 14px;
+      background: rgba(10,20,40,0.6); padding: 8px 10px; border-radius: 8px; line-height: 1.35;
+      box-shadow: 0 4px 16px rgba(0,0,0,0.35);
+    }
+    .hud b { color: #7dd3fc; }
+  </style>
+</head>
+<body>
+  <div id="gameContainer"></div>
+
+  <div id="debug" style="
+      position:absolute; right:10px; top:10px; background:rgba(0,0,0,0.5);
+      color:#9ae6b4; font-family:monospace; font-size:12px; padding:6px 8px;
+      border-radius:6px; display:none; z-index:9999;">
+    debug: off
+  </div>
+
+  <div class="hud" id="hud">
+    <div><b>WW2 Pacific RTS — MVP</b></div>
+    <div><i>Pan camera with WASD or arrow keys.</i></div>
+    <div>Factions: <b>US</b> (you, blue) vs <b>Japan</b> (AI, red)</div>
+    <div>Controls: Left-click select (drag to box-select). Right-click move/attack.</div>
+    <div>Keys: <b>A</b> attack-move, <b>H</b> hold, <b>1</b> Rifle Squad, <b>2</b> Tank, <b>3</b> MG Nest (spawn at HQ, costs none for MVP)</div>
+    <div>Win: Destroy enemy HQ. Lose: Your HQ destroyed.</div>
+  </div>
+
+  <script>
+  // ======= CONFIG =======
+  const WORLD_W = 2400;  // world size
+  const WORLD_H = 1600;
+  const VIEW_W  = 1200;  // camera size
+  const VIEW_H  = 720;
+  const TILE = 40;       // island map tile size
+  const GRID_W = Math.floor(WORLD_W / TILE);
+  const GRID_H = Math.floor(WORLD_H / TILE);
+
+  // Unit kinds
+  const KINDS = {
+    US_RIFLE: 'US_RIFLE',
+    US_TANK: 'US_TANK',
+    US_MG: 'US_MG',
+    JP_RIFLE: 'JP_RIFLE',
+    JP_TANK: 'JP_TANK',
+    JP_MG: 'JP_MG',
+    US_HQ: 'US_HQ',
+    JP_HQ: 'JP_HQ',
+  };
+
+  // Base stats (very rough placeholders)
+  const STATS = {
+    [KINDS.US_RIFLE]: { hp: 120, speed: 110, range: 180, rof: 0.6, dmg: 8, radius: 14, isSquad: true },
+    [KINDS.JP_RIFLE]: { hp: 120, speed: 110, range: 180, rof: 0.6, dmg: 8, radius: 14, isSquad: true },
+    [KINDS.US_TANK]:  { hp: 450, speed: 90,  range: 240, rof: 1.2, dmg: 26, radius: 18 },
+    [KINDS.JP_TANK]:  { hp: 400, speed: 95,  range: 230, rof: 1.1, dmg: 24, radius: 18 },
+    [KINDS.US_MG]:    { hp: 220, speed: 0,   range: 260, rof: 0.25, dmg: 14, radius: 16, isEmplacement: true },
+    [KINDS.JP_MG]:    { hp: 220, speed: 0,   range: 260, rof: 0.25, dmg: 14, radius: 16, isEmplacement: true },
+    [KINDS.US_HQ]:    { hp: 1200, speed: 0,  range: 0,   rof: 0,   dmg: 0,  radius: 28, isBuilding: true },
+    [KINDS.JP_HQ]:    { hp: 1200, speed: 0,  range: 0,   rof: 0,   dmg: 0,  radius: 28, isBuilding: true },
+  };
+
+  // ======= GAME BOOT =======
+  const config = {
+    type: Phaser.AUTO,
+    parent: 'gameContainer',
+    width: VIEW_W,
+    height: VIEW_H,
+    backgroundColor: '#08131f',
+    physics: { default: 'arcade', arcade: { debug: false } },
+    scene: { preload, create, update },
+    fps: { target: 60 }
+  };
+
+  const game = new Phaser.Game(config);
+  // --- Debug overlay ---
+  let debugOn = false;
+  let debugDiv = null;
+  window.addEventListener('DOMContentLoaded', () => { debugDiv = document.getElementById('debug'); });
+  function dbg(s){ if (!debugOn || !debugDiv) return; debugDiv.textContent = s; }
+
+
+  // ======= GLOBALS (kept on scene) =======
+  let scene;
+
+  function preload() { /* no external assets — all vector-drawn */ }
+
+  function create() {
+    // Toggle debug overlay with 'D'
+    this.input.keyboard.on('keydown-D', ()=>{
+      debugOn = !debugOn;
+      if (debugDiv) debugDiv.style.display = debugOn ? 'block' : 'none';
+      dbg('debug: on');
+    });
+
+    scene = this;
+
+    // World setup
+    this.cameras.main.setBounds(0, 0, WORLD_W, WORLD_H);
+    this.physics.world.setBounds(0, 0, WORLD_W, WORLD_H);
+
+    // Generate island map (simple noise-y mask over water)
+    this.mapLayer = this.add.layer();
+    const waterColor = 0x0a223a;
+    const sandColor = 0xc2b280;
+    const grassColor = 0x1b5e20;
+
+    // noise helpers
+    const rnd = new Phaser.Math.RandomDataGenerator(['rts-seed']);
+    const islandMask = [];
+    for (let gy = 0; gy < GRID_H; gy++) {
+      islandMask[gy] = [];
+      for (let gx = 0; gx < GRID_W; gx++) {
+        const nx = (gx / GRID_W) * 2 - 1; // -1..1
+        const ny = (gy / GRID_H) * 2 - 1;
+        const d = Math.sqrt(nx*nx + ny*ny); // distance from center
+        // base: circle island with perturbation
+        let v = 1 - d + (rnd.frac() - 0.5) * 0.25;
+        islandMask[gy][gx] = v; // >0: land, <=0: water
+        const color = v <= 0 ? waterColor : (v < 0.08 ? sandColor : grassColor);
+        const rect = this.add.rectangle(gx*TILE+TILE/2, gy*TILE+TILE/2, TILE, TILE, color).setDepth(-10);
+        rect.setStrokeStyle(0.25, 0x000000, 0.25);
+        this.mapLayer.add(rect);
+      }
+    }
+
+    // Groups & state
+    this.units = [];
+    this.bullets = this.add.group();
+    this.selection = new Set();
+    this.input.setDefaultCursor('url(data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><path fill="white" d="M4 2l10 10l-6 2l2 6l2-6l6-2z"/></svg>) 2 2, auto');
+
+    // Spawn HQs
+    const usHQ = spawnUnit(KINDS.US_HQ, 260, WORLD_H-260, 'US');
+    const jpHQ = spawnUnit(KINDS.JP_HQ, WORLD_W-260, 260, 'JP');
+
+    // Center camera on the player HQ so you see your units immediately
+    this.cameras.main.centerOn(usHQ.x, usHQ.y);
+
+    // Initial armies
+    spawnUnit(KINDS.US_RIFLE, usHQ.x+80, usHQ.y-40, 'US');
+    spawnUnit(KINDS.US_TANK, usHQ.x-80, usHQ.y+40, 'US');
+    spawnUnit(KINDS.US_MG, usHQ.x+160, usHQ.y+10, 'US');
+
+    spawnUnit(KINDS.JP_RIFLE, jpHQ.x-80, jpHQ.y+40, 'JP');
+    spawnUnit(KINDS.JP_TANK, jpHQ.x+80, jpHQ.y-40, 'JP');
+    spawnUnit(KINDS.JP_MG, jpHQ.x-160, jpHQ.y-10, 'JP');
+
+    // Camera controls
+    this.cursors = this.input.keyboard.createCursorKeys();
+    this.keys = this.input.keyboard.addKeys('W,A,S,D,ONE,TWO,THREE,H');
+
+    // Selection box
+    this.selRect = this.add.rectangle(0,0,1,1,0x66ccff,0.15).setStrokeStyle(1,0x66ccff,0.9).setVisible(false).setDepth(1000);
+    this.selStart = null;
+
+    // Mouse input
+    
+    // ---------- INPUT (robust) ----------
+    this._isDraggingSelect = false;
+
+    this.input.on('pointerdown', (p) => {
+      dbg(`down btn=${p.event ? p.event.button : 'NA'} world=(${Math.round(p.worldX)},${Math.round(p.worldY)})`);
+
+      const isLeft = !p.event || p.event.button === 0;
+      const isRight = p.event && p.event.button === 2;
+      if (isRight) return; // we only start box on left
+      if (!isLeft) return;
+
+      this._isDraggingSelect = true;
+      this.selStart = new Phaser.Math.Vector2(p.worldX, p.worldY);
+      this.selRect.setVisible(true);
+      this.selRect.setPosition(p.worldX, p.worldY);
+      this.selRect.setSize(1,1);
+    });
+
+    this.input.on('pointermove', (p) => {
+      dbg(`move drag=${this._isDraggingSelect?'1':'0'} world=(${Math.round(p.worldX)},${Math.round(p.worldY)})`);
+
+      if (!this._isDraggingSelect || !this.selStart) return;
+      const x = Math.min(this.selStart.x, p.worldX);
+      const y = Math.min(this.selStart.y, p.worldY);
+      const w = Math.abs(this.selStart.x - p.worldX);
+      const h = Math.abs(this.selStart.y - p.worldY);
+      this.selRect.setPosition(x + w/2, y + h/2);
+      this.selRect.setSize(w, h);
+    });
+
+    this.input.on('pointerup', (p) => {
+      dbg(`up btn=${p.event ? p.event.button : 'NA'} sel_size=${this.selection.size}`);
+
+      const isRight = p.event && p.event.button === 2;
+
+      // RIGHT: command
+      if (isRight) {
+        issueRightClickCommand(p.worldX, p.worldY);
+        this._isDraggingSelect = false;
+        this.selRect.setVisible(false);
+        this.selStart = null;
+        return;
+      }
+
+      // LEFT: finalize selection (click or box)
+      const hadDrag = this._isDraggingSelect;
+      this._isDraggingSelect = false;
+
+      // Hide box immediately
+      const boxBounds = this.selRect.getBounds();
+      this.selRect.setVisible(false);
+      this.selStart = null;
+
+      // If tiny area -> treat as click
+      const tiny = (boxBounds.width < 5 && boxBounds.height < 5);
+      if (tiny) {
+        const hit = pickUnitAt(p.worldX, p.worldY, (u)=>u.faction==='US');
+        for (const u of this.units) u.setSelected(false);
+        this.selection.clear();
+        if (hit) { this.selection.add(hit); hit.setSelected(true); }
+        return;
+      }
+
+      // Otherwise box select
+      this.selection.clear();
+      for (const u of this.units) {
+        if (u.faction !== 'US') continue;
+        if (!u.alive) continue;
+        const circle = new Phaser.Geom.Circle(u.x, u.y, u.radius);
+        if (Phaser.Geom.Rectangle.Overlaps(boxBounds, circle.getBounds())) {
+          this.selection.add(u);
+          u.setSelected(true);
+        } else {
+          u.setSelected(false);
+        }
+      }
+    });
+
+    // Prevent context menu on right-click inside canvas
+    this.input.mouse.disableContextMenu();
+
+    // Safety: cancel selection if pointer leaves canvas/window
+    this.input.on('gameout', () => { this._isDraggingSelect=false; this.selRect.setVisible(false); this.selStart=null; });
+    this.input.on('pointerout', () => { this._isDraggingSelect=false; this.selRect.setVisible(false); this.selStart=null; });
+
+
+    // Prevent context menu on right-click inside canvas
+    this.input.mouse.disableContextMenu();
+    // Safety: cancel selection if pointer leaves canvas/window
+    this.input.on('gameout', () => { this._isDraggingSelect=false; this.selRect.setVisible(false); this.selStart=null; });
+    this.input.on('pointerout', () => { this._isDraggingSelect=false; this.selRect.setVisible(false); this.selStart=null; });
+
+
+    // Produce units hotkeys (spawns at HQ with small spread)
+    this.input.keyboard.on('keydown-ONE', ()=> spawnAtHQ(usHQ, KINDS.US_RIFLE));
+    this.input.keyboard.on('keydown-TWO', ()=> spawnAtHQ(usHQ, KINDS.US_TANK));
+    this.input.keyboard.on('keydown-THREE', ()=> spawnAtHQ(usHQ, KINDS.US_MG));
+
+    // Simple AI loop
+    this.time.addEvent({ delay: 3000, loop: true, callback: aiTick });
+
+    // Win/Lose text
+    this.winText = this.add.text(VIEW_W/2, 40, '', { fontFamily:'system-ui', fontSize: 22, color:'#e6f2ff' }).setScrollFactor(0).setOrigin(0.5,0);
+  }
+
+  function update(time, dt) {
+    const cam = this.cameras.main;
+    const spd = 400 * (dt/1000);
+    if (this.cursors.left.isDown || this.keys.A.isDown) cam.scrollX -= spd;
+    if (this.cursors.right.isDown || this.keys.D.isDown) cam.scrollX += spd;
+    if (this.cursors.up.isDown || this.keys.W.isDown) cam.scrollY -= spd;
+    if (this.cursors.down.isDown || this.keys.S.isDown) cam.scrollY += spd;
+
+    // Update units
+    for (const u of this.units) u.tick(dt/1000);
+
+    // Check win/lose
+    const usAlive = scene.units.some(u=>u.kind===KINDS.US_HQ && u.alive);
+    const jpAlive = scene.units.some(u=>u.kind===KINDS.JP_HQ && u.alive);
+    if (!jpAlive && usAlive) scene.winText.setText('Victory! Enemy HQ destroyed.');
+    else if (!usAlive && jpAlive) scene.winText.setText('Defeat. Your HQ was destroyed.');
+  }
+
+  // ======= HELPERS =======
+  function isLand(x,y){
+    const gx = Math.floor(x / TILE); const gy = Math.floor(y / TILE);
+    if (gx<0||gy<0||gx>=GRID_W||gy>=GRID_H) return false;
+    return scene ? scene.mapLayer.list[gy*GRID_W+gx].fillColor !== 0x0a223a : false;
+  }
+
+  function clampToLand(x,y){
+    // Nudge point to nearest land by probing in a spiral
+    if (isLand(x,y)) return {x,y};
+    const maxR = 20; const step = TILE/2;
+    for (let r=step; r<maxR*step; r+=step) {
+      for (let a=0; a<Math.PI*2; a+=Math.PI/8) {
+        const nx = x + Math.cos(a)*r; const ny = y + Math.sin(a)*r;
+        if (isLand(nx,ny)) return {x:nx,y:ny};
+      }
+    }
+    return {x,y};
+  }
+
+  function pickUnitAt(x,y, predicate = ()=>true){
+    let best=null, bestD=1e9;
+    for (const u of scene.units) {
+      if (!u.alive) continue;
+      if (!predicate(u)) continue;
+      const d = Phaser.Math.Distance.Between(x,y,u.x,u.y);
+      if (d < u.radius+8 && d < bestD) { best=u; bestD=d; }
+    }
+    return best;
+  }
+
+  function issueRightClickCommand(x,y){
+    const enemy = pickUnitAt(x,y, (u)=>u.faction==='JP');
+    if (enemy) {
+      for (const u of scene.selection) u.issueAttack(enemy);
+    } else {
+      const p = clampToLand(x,y);
+      const formation = formOffsets(scene.selection.size);
+      let i=0;
+      for (const u of scene.selection) {
+        const off = formation[i++] || {x:0,y:0};
+        u.issueMove(p.x+off.x, p.y+off.y, scene.input.keyboard.checkDown(scene.keys.A, 100) ? 'attackMove' : 'move');
+      }
+    }
+  }
+
+  function formOffsets(n){
+    // simple square formation with spacing
+    const out=[]; const spacing=36; const side=Math.ceil(Math.sqrt(n));
+    const half=(side-1)/2;
+    for (let i=0;i<n;i++){
+      const r=Math.floor(i/side)-half; const c=(i%side)-half;
+      out.push({x:c*spacing,y:r*spacing});
+    }
+    return out;
+  }
+
+  function spawnAtHQ(hq, kind){
+    const angle = Phaser.Math.FloatBetween(0, Math.PI*2);
+    const r = 80;
+    const x = hq.x + Math.cos(angle)*r;
+    const y = hq.y + Math.sin(angle)*r;
+    const p = clampToLand(x,y);
+    const u = spawnUnit(kind, p.x, p.y, 'US');
+    // select newly spawned
+    for (const s of scene.selection) s.setSelected(false);
+    scene.selection.clear();
+    scene.selection.add(u); u.setSelected(true);
+  }
+
+  function aiTick(){
+    // Very simple AI: build a unit occasionally and send towards US HQ
+    const jpHQ = scene.units.find(u=>u.kind===KINDS.JP_HQ && u.alive);
+    const usHQ = scene.units.find(u=>u.kind===KINDS.US_HQ && u.alive);
+    if (!jpHQ || !usHQ) return;
+
+    // Randomly produce one of three
+    const roll = Math.random();
+    let kind = KINDS.JP_RIFLE; if (roll>0.66) kind=KINDS.JP_TANK; else if (roll>0.33) kind=KINDS.JP_MG;
+    const u = spawnUnit(kind, jpHQ.x + Phaser.Math.Between(-120,120), jpHQ.y + Phaser.Math.Between(-120,120), 'JP');
+
+    if (u.stats.speed>0) u.issueMove(usHQ.x, usHQ.y, 'attackMove');
+  }
+
+  function spawnUnit(kind, x, y, faction){
+    const stats = STATS[kind];
+    const color = faction==='US' ? 0x4aa3ff : 0xff6b6b;
+    const stroke = faction==='US' ? 0x083b6d : 0x5a0b0b;
+
+    const g = scene.add.graphics();
+    g.lineStyle(2, stroke, 1);
+    g.fillStyle(color, 1);
+
+    // Draw primitive shape per class
+    if (kind.includes('TANK')) {
+      // hull
+      g.fillRoundedRect(-18,-12,36,24,4); g.strokeRoundedRect(-18,-12,36,24,4);
+      // turret
+      g.fillCircle(0,0,8); g.strokeCircle(0,0,8);
+      // barrel
+      g.lineStyle(3, stroke, 1); g.beginPath(); g.moveTo(6,0); g.lineTo(22,0); g.strokePath();
+    } else if (kind.includes('MG')) {
+      g.fillRect(-16,-16,32,32); g.strokeRect(-16,-16,32,32);
+      g.lineStyle(3, stroke, 1); g.beginPath(); g.moveTo(0,-16); g.lineTo(0,-30); g.strokePath();
+    } else if (kind.includes('HQ')) {
+      g.fillStyle(faction==='US'?0x7dd3fc:0xffa1a1, 1);
+      g.fillRoundedRect(-28,-28,56,56,6); g.lineStyle(3, stroke, 1); g.strokeRoundedRect(-28,-28,56,56,6);
+      g.lineStyle(2, 0xffffff, 0.35); g.beginPath(); g.moveTo(-20,0); g.lineTo(20,0); g.moveTo(0,-20); g.lineTo(0,20); g.strokePath();
+    } else {
+      // squad circle
+      g.fillCircle(0,0,14); g.strokeCircle(0,0,14);
+      g.fillStyle(0xffffff, 0.08);
+      for (let i=0;i<5;i++) g.fillCircle(Math.cos(i*1.256)*9, Math.sin(i*1.256)*9, 3);
+    }
+
+    const container = scene.add.container(x,y,[g]);
+    scene.physics.add.existing(container);
+    container.body.setCircle(stats.radius || 16, -(stats.radius||16), -(stats.radius||16));
+    container.body.setCollideWorldBounds(true);
+
+    const unit = new Unit(container, kind, faction, stats);
+    scene.units.push(unit);
+    return unit;
+  }
+
+  // ======= UNIT CLASS =======
+  class Unit {
+    constructor(container, kind, faction, stats){
+      this.c = container; this.kind = kind; this.faction=faction; this.stats=stats; this.radius = stats.radius||16;
+      this.x = container.x; this.y=container.y; this.hp = stats.hp; this.alive = true;
+      this.target = null; this.order = null; this.selected=false; this.fireCd = 0; this.holdPosition=false;
+      this.selRing = scene.add.graphics().setDepth(999); this.drawSelection();
+    }
+
+    setSelected(s){ this.selected=s; this.drawSelection(); }
+
+    drawSelection(){
+      this.selRing.clear();
+      if (!this.selected || !this.alive) return;
+      this.selRing.lineStyle(2, 0x7dd3fc, 0.9);
+      this.selRing.strokeCircle(this.x, this.y, this.radius+6);
+    }
+
+    issueMove(x,y, mode='move'){
+      if (!this.alive) return;
+      this.order = { type: mode, x, y };
+      if (mode==='attackMove') this.target=null;
+    }
+
+    issueAttack(target){ if (!this.alive) return; this.order = { type:'attack', target }; this.target=target; }
+
+    takeDamage(d){
+      if (!this.alive) return;
+      this.hp -= d; floatingText(this.x, this.y, `-${Math.floor(d)}`, this.faction==='US'?0x9ad1ff:0xffb4b4);
+      if (this.hp<=0){ this.alive=false; this.c.destroy(); this.selRing.destroy(); }
+    }
+
+    acquireTarget(){
+      const enemies = scene.units.filter(u=>u.alive && u.faction!==this.faction);
+      let best=null, bestD=Infinity;
+      for (const e of enemies){
+        const d = Phaser.Math.Distance.Between(this.x,this.y,e.x,e.y);
+        if (d < this.stats.range && d<bestD) { best=e; bestD=d; }
+      }
+      return best;
+    }
+
+    moveTowards(tx,ty, dt){
+      if (this.stats.speed<=0) return;
+      const v = new Phaser.Math.Vector2(tx-this.x, ty-this.y);
+      const dist = v.length(); if (dist<2){ this.c.body.setVelocity(0,0); return; }
+      v.normalize().scale(this.stats.speed);
+      // Prevent moving into water: probe next step
+      const nx = this.x + v.x*dt; const ny = this.y + v.y*dt;
+      if (isLand(nx,ny)) this.c.body.setVelocity(v.x, v.y);
+      else this.c.body.setVelocity(0,0);
+    }
+
+    fireAt(target){
+      if (this.fireCd>0) return;
+      this.fireCd = this.stats.rof;
+      // simple hitscan-ish with tracer
+      const dmg = this.stats.dmg * (0.85 + Math.random()*0.3);
+      drawTracer(this.x,this.y,target.x,target.y, this.faction==='US'?0x9ad1ff:0xffa1a1);
+      target.takeDamage(dmg);
+    }
+
+    tick(dt){
+      if (!this.alive) return;
+      this.x = this.c.x; this.y = this.c.y;
+      if (this.fireCd>0) this.fireCd -= dt;
+
+      // selection ring follows
+      if (this.selected){ this.drawSelection(); }
+
+      // Resolve orders
+      if (this.order){
+        if (this.order.type==='attack'){
+          if (!this.order.target || !this.order.target.alive) { this.order=null; }
+          else {
+            const d = Phaser.Math.Distance.Between(this.x,this.y,this.order.target.x,this.order.target.y);
+            if (d>this.stats.range*0.95) this.moveTowards(this.order.target.x, this.order.target.y, dt); else this.c.body.setVelocity(0,0);
+            if (d <= this.stats.range) this.fireAt(this.order.target);
+          }
+        } else if (this.order.type==='move' || this.order.type==='attackMove') {
+          const d = Phaser.Math.Distance.Between(this.x,this.y,this.order.x,this.order.y);
+          if (d>8) this.moveTowards(this.order.x,this.order.y, dt); else { this.c.body.setVelocity(0,0); if(this.order.type==='move') this.order=null; }
+          if (this.order && this.order.type==='attackMove'){
+            const t = this.acquireTarget(); if (t) { this.order = { type:'attack', target: t }; }
+          }
+        }
+      } else if (!this.holdPosition) {
+        // idle auto-acquire
+        const t = this.acquireTarget(); if (t) this.order = { type:'attack', target: t };
+      }
+
+      // Keep inside world
+      this.c.body.setBounce(0);
+    }
+  }
+
+  // ======= VFX & UI =======
+  function drawTracer(x1,y1,x2,y2,color){
+    const g = scene.add.graphics();
+    g.lineStyle(2, color, 0.9);
+    g.beginPath(); g.moveTo(x1,y1); g.lineTo(x2,y2); g.strokePath();
+    scene.tweens.add({ targets:g, alpha:0, duration:120, onComplete: ()=>g.destroy() });
+  }
+
+  function floatingText(x,y,txt,color){
+    const t = scene.add.text(x,y,txt,{ fontFamily:'system-ui', fontSize:12, color:'#ffffff' }).setOrigin(0.5);
+    t.setStroke('#000000', 3); t.setTint(color);
+    scene.tweens.add({ targets:t, y:y-24, alpha:0.0, duration:700, onComplete:()=>t.destroy() });
+  }
+
+  // ======= END =======
+  </script>
+</body>
+</html>
